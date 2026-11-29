@@ -2,12 +2,16 @@ from __future__ import annotations
 from sympy import (exp, log, Matrix, Array, derive_by_array, ImmutableMatrix,
     ImmutableDenseNDimArray, Transpose, Inverse, Determinant, MatPow, ZeroMatrix,
     Trace, atan2)
+from sympy.combinatorics.permutations import Permutation
 from sympy.core.symbol import symbols, Dummy
 from sympy.core.function import Lambda
 from sympy.functions.elementary.trigonometric import (cos, sin)
+from sympy.matrices.expressions.funcmatrix import FunctionMatrix
 from sympy.matrices.expressions.diagonal import DiagMatrix, DiagonalMatrix
 from sympy.matrices.expressions.matexpr import MatrixExpr, MatrixSymbol, MatrixElement
 from sympy.matrices.expressions.special import Identity, MatrixUnit
+from sympy.matrices.expressions.fourier import DFT
+from sympy.matrices.expressions.permutation import PermutationMatrix
 from sympy.testing.pytest import raises
 from sympy.matrices.expressions.applyfunc import ElementwiseApplyFunction
 from sympy.tensor.array.expressions.array_expressions import ArraySymbol, ArrayTensorProduct, \
@@ -94,6 +98,26 @@ def test_array_derive_with_common_matrices():
     expr = MatrixSymbol("M", 2, 2)
     assert array_derive(expr, expr) == PermuteDims(ArrayTensorProduct(I2, I2), [0, 2, 1, 3])
 
+# These matrix expression classes lack conversion implementations.
+# They are not currently converted by convert_matrix_to_array.
+def test_array_derive_with_general_matrix_fallback():
+    i, j = symbols('i j', integer=True)
+    M = MatrixSymbol('M', 3, 3)
+    expr = FunctionMatrix(3, 3, Lambda((i, j), i + j))
+    assert array_derive(expr, M) == ZeroArray(3, 3, 3, 3)
+    Z = ArraySymbol('Z', (2, 3))
+    expr = DFT(3)
+    assert array_derive(expr, Z) == ZeroArray(2, 3, 3, 3)
+    expr = PermutationMatrix(Permutation(1, 2, 0))
+    assert array_derive(expr, M) == ZeroArray(3, 3, 3, 3)
+
+
+def test_array_derive_with_dependent_unconverted_matrix():
+    i, j = symbols('i j', integer=True)
+    M = MatrixSymbol('M', 3, 3)
+    expr = FunctionMatrix(3, 3, Lambda((i, j), M[i, j]))
+    raises(NotImplementedError, lambda: array_derive(expr, M))
+
 
 def test_array_derive_permutedims_non_matrix():
     # The PermuteDims derivative rule must not assume a rank-2 operand: it
@@ -138,6 +162,9 @@ def test_array_derive_zero_expressions():
     assert array_derive(ZeroArray(3,), v) == ZeroArray(2, 3)
     assert array_derive(ZeroMatrix(2, 2), M) == ZeroArray(2, 2, 2, 2)
     assert array_derive(ZeroMatrix(2, 3), v) == ZeroArray(2, 2, 3)
+    # MatrixUnit is a constant matrix expression and should
+    # differentiate to a zero array like other special matrix expressions.
+    assert array_derive(MatrixUnit(2, 3, 1, 2), M) == ZeroArray(2, 2, 2, 3)
 
 
 def test_array_derive_onearray():

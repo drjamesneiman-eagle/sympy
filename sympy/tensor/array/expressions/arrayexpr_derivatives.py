@@ -165,6 +165,11 @@ def _(expr: Identity, x: _ArrayExpr):
     return ZeroArray(*(x.shape + expr.shape))
 
 
+@array_derive.register(MatrixUnit)
+def _(expr: MatrixUnit, x: _ArrayExpr):
+    return ZeroArray(*(x.shape + expr.shape))
+
+
 @array_derive.register(OneMatrix)
 def _(expr: OneMatrix, x: _ArrayExpr):
     return ZeroArray(*(x.shape + expr.shape))
@@ -241,6 +246,8 @@ def _(expr: ArrayElementwiseApplyFunc, x: Expr):
 
 @array_derive.register(MatrixExpr)
 def _(expr: MatrixExpr, x: Expr):
+    if expr.free_symbols.isdisjoint(x.free_symbols):
+        return ZeroArray(*(get_shape(x) + expr.shape))
     cg = convert_matrix_to_array(expr)
     if cg == expr:
         # Avoid infinite looping:
