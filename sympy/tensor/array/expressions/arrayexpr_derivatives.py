@@ -1,13 +1,21 @@
 from __future__ import annotations
 import operator
 from functools import reduce, singledispatch
-
 from sympy.core.singleton import S
-from sympy import MatrixBase, derive_by_array, Integer, Determinant, Function, MatPow, Dummy, Pow, Mul, Add
+from sympy import (
+    MatrixBase, derive_by_array, Integer, Function, Lambda,
+    MatAdd, Dummy, Pow, Mul, Add, Max
+)
+from sympy.functions.elementary.exponential import log
 from sympy.tensor.array import NDimArray
+from sympy.core.basic import Basic
 from sympy.core.expr import Expr
+from sympy.matrices.expressions.determinant import Determinant
 from sympy.matrices.expressions.diagonal import DiagMatrix, DiagonalMatrix
 from sympy.matrices.expressions.inverse import Inverse
+from sympy.matrices.expressions.matmul import MatMul
+from sympy.matrices.expressions.matpow import MatPow
+from sympy.matrices.expressions.slice import MatrixSlice
 from sympy.matrices.expressions.trace import Trace
 from sympy.matrices.expressions.matexpr import (MatrixExpr, MatrixSymbol, MatrixElement)
 from sympy.matrices.expressions.special import Identity, OneMatrix, MatrixUnit, ZeroMatrix
@@ -15,11 +23,910 @@ from sympy.matrices.expressions.transpose import Transpose
 from sympy.combinatorics.permutations import _af_invert
 from sympy.matrices.expressions.applyfunc import ElementwiseApplyFunction
 from sympy.tensor.array.expressions.array_expressions import (
-    _ArrayExpr, ZeroArray, OneArray, ArraySymbol, ArrayTensorProduct, ArrayAdd,
-    PermuteDims, ArrayDiagonal, ArrayElementwiseApplyFunc, get_ndim,
-    get_shape, ArrayContraction, _array_tensor_product, _array_contraction,
-    _array_diagonal, _array_add, _permute_dims, Reshape, ArraySum)
+    _ArrayExpr, ZeroArray, OneArray, ArrayElement, ArraySymbol, ArrayTensorProduct, ArrayAdd,
+    PermuteDims, ArrayDiagonal, ArrayElementwiseApplyFunc, get_ndim, get_shape, ArrayContraction,
+    _array_tensor_product, _array_contraction, _array_diagonal, _array_add, _permute_dims,
+    Reshape, ArraySum, _find_metadata_conflict, _is_plain_scalar)
 from sympy.tensor.array.expressions.from_matrix_to_array import convert_matrix_to_array
+from .array_component import _select_axes, _select_component
+from .utils import (
+    _find_binding_conflict,
+    _find_derivative_conflict,
+    _unique_preorder_traversal,
+)
+
+_MAX_TRANSFORMATION_DEPTH = 32
+
+
+class _UnsupportedStructuredLifting(NotImplementedError):
+    """Indicate the absence of an established structured lifting rule."""
+
+
+def _lift_captured_coefficients_unary(node, variable, array, reconstruct):
+    """Lift a unary expression while preserving its original axes."""
+    original_expr = node.expr
+    lifted_expr = _lift_captured_coefficients_recursive(original_expr, variable, array)
+    if lifted_expr == original_expr:
+        return node
+
+    original_shape = get_shape(original_expr)
+    lifted_shape = get_shape(lifted_expr)
+    if lifted_shape == original_shape:
+        added_shape = ()
+    else:
+        array_shape = get_shape(array)
+        expected_shape = array_shape + original_shape
+        if lifted_shape != expected_shape:
+            raise ValueError(
+                f"Unexpected lifted shape in {type(node).__name__}: "
+                f"{lifted_shape}; expected {original_shape} or "
+                f"{expected_shape}"
+            )
+        added_shape = array_shape
+
+    return reconstruct(lifted_expr, added_shape)
+
+
+def _lift_captured_coefficients_child(node, variable, array):
+    """Lift a unary expression's child and determine its added rank."""
+    original_tensor = node.args[0]
+    lifted_tensor = _lift_captured_coefficients_recursive(
+        original_tensor, variable, array
+    )
+    if lifted_tensor == original_tensor:
+        return original_tensor, None
+
+    original_shape = get_shape(original_tensor)
+    lifted_shape = get_shape(lifted_tensor)
+    expected_shape = get_shape(array) + original_shape
+    if lifted_shape != expected_shape:
+        raise ValueError(
+            f"Unexpected lifted shape in {type(node).__name__}: "
+            f"{lifted_shape}; expected {expected_shape}"
+        )
+
+    return lifted_tensor, len(get_shape(array))
+
+
+def _requires_matrix_power_preservation(expr):
+    """
+    Determine whether component selection must preserve a matrix.
+
+    Matrix powers whose exponents are not literal non-negative
+    integers are preserved to avoid premature component expansion.
+    """
+    for node in _unique_preorder_traversal(expr):
+        if isinstance(node, MatPow):
+            exponent = node.exp
+
+            if not (
+                isinstance(exponent, Integer)
+                and exponent.is_nonnegative is True
+            ):
+                return True
+
+    return False
+
+
+def _normalize_scalar_components(expr, variable):
+    """
+    Normalize variable-dependent components in a scalar expression.
+
+    Process descendants before their enclosing expressions and
+    recursively normalize expressions generated by component
+    selection.
+
+    Memoize completed transformations and matrix-preservation
+    decisions within this invocation. Reject transformation cycles,
+    excessive transformation depth, and unsupported residual
+    variable-dependent components.
+
+    Transformation depth counts successive component selection
+    rewrites along a recursive path, not ordinary descent through
+    the expression.
+
+    Preserve matrix components whose expansion could prematurely
+    restrict the domain of a matrix power.
+    """
+    cache = {}
+    preservation_cache = {}
+    active = set()
+
+    def preserve_matrix(matrix):
+        if matrix not in preservation_cache:
+            preservation_cache[matrix] = (
+                _requires_matrix_power_preservation(matrix)
+            )
+
+        return preservation_cache[matrix]
+
+    def visit(node, depth=0):
+        if not isinstance(node, Basic):
+            return node
+
+        if node in cache:
+            return cache[node]
+
+        if node in active:
+            raise NotImplementedError(
+                "Recursive scalar component normalization "
+                "is not supported."
+            )
+
+        original = node
+        active.add(original)
+
+        try:
+            args = node.args
+
+            newargs = tuple(
+                visit(arg, depth)
+                for arg in args
+            )
+
+            if newargs != args:
+                node = node.func(*newargs)
+
+            if isinstance(node, (MatrixElement, ArrayElement)):
+                parent = (
+                    node.parent
+                    if isinstance(node, MatrixElement)
+                    else node.name
+                )
+
+                if variable in parent.free_symbols:
+                    selected = _select_component(
+                        parent,
+                        tuple(node.indices),
+                        preserve_matrix=preserve_matrix,
+                    )
+
+                    if selected != node:
+                        if depth >= _MAX_TRANSFORMATION_DEPTH:
+                            raise NotImplementedError(
+                                "Scalar component normalization "
+                                "transformation depth exceeded."
+                            )
+
+                        node = visit(selected, depth + 1)
+
+            cache[original] = node
+
+            return node
+
+        finally:
+            active.remove(original)
+
+    result = visit(expr)
+
+    # Validate the completed normalized expression rather than
+    # rejecting intermediate components that may subsequently
+    # disappear through reconstruction or cancellation.
+    for node in _unique_preorder_traversal(result):
+        if not isinstance(node, (MatrixElement, ArrayElement)):
+            continue
+
+        parent = (
+            node.parent
+            if isinstance(node, MatrixElement)
+            else node.name
+        )
+
+        if variable not in parent.free_symbols:
+            continue
+
+        if (
+            isinstance(node, MatrixElement)
+            and preserve_matrix(parent)
+        ):
+            continue
+
+        raise NotImplementedError(
+            "Scalar component normalization left an "
+            "unsupported variable-dependent component."
+        )
+
+    return result
+
+
+def _is_eligible_scalar(expr):
+    """
+    Determine whether an expression supports scalar lifting.
+
+    Eligible expressions must be commutative scalar ``Expr`` objects.
+    Structured rank-zero array expressions are not eligible for this
+    scalar lifting path.
+    """
+    return (
+        isinstance(expr, Expr)
+        and _is_plain_scalar(expr)
+        and expr.is_commutative is True
+    )
+
+
+def _lift_dependent_scalar(expr, variable, array):
+    """
+    Lift a dependent scalar expression over a substitution array.
+
+    Normalize variable-dependent components and reject unsupported
+    scalar representations, substitution-dependent unevaluated
+    derivatives, and conflicting lexical binding declarations.
+
+    The caller must establish dependence on the substitution
+    variable and validate dimensional and index-range metadata.
+
+    These checks do not guarantee general substitution safety
+    or safety under subsequent symbolic specialization.
+    """
+    if not _is_eligible_scalar(expr):
+        raise NotImplementedError(
+            "Captured-coefficient lifting of unsupported "
+            "scalar expressions is not supported."
+        )
+
+    normalized = _normalize_scalar_components(
+        expr,
+        variable,
+    )
+
+    if _find_derivative_conflict(
+        normalized,
+        {variable},
+    ) is not None:
+        raise NotImplementedError(
+            "Captured-coefficient lifting with "
+            "substitution-dependent unevaluated "
+            "derivatives is not supported."
+        )
+
+    conflict_symbols = {variable} | array.free_symbols
+
+    if _find_binding_conflict(
+        normalized,
+        conflict_symbols,
+    ) is not None:
+        raise NotImplementedError(
+            "Captured-coefficient lifting with conflicting "
+            "bound variables is not supported."
+        )
+
+    return ArrayElementwiseApplyFunc(
+        Lambda(variable, normalized),
+        array,
+    )
+
+
+def _multiply_participating_matrices(
+    left, left_participates,
+    right, right_participates,
+    array_rank,
+):
+    """
+    Multiply matrices while aligning substitution axes.
+
+    Let S be the substitution array shape. A participating
+    left factor has shape S + (m, n), and a participating
+    right factor has shape S + (n, p). Non-participating
+    factors have only their original matrix axes.
+
+    Parameters
+    ==========
+
+    left, right
+        Matrix factors, possibly with leading substitution axes.
+
+    left_participates, right_participates : bool
+        Whether the corresponding factor participates in the
+        substitution axis alignment.
+
+    array_rank : int
+        Rank of the substitution array.
+
+    Returns
+    =======
+
+    tuple
+        The resulting expression and its participation flag.
+        The result has shape S + (m, p) if either factor
+        participates; (m, p) otherwise.
+
+    Notes
+    =====
+
+    When both factors participate and the substitution rank is
+    positive, corresponding substitution axes are diagonalized
+    before contracting the matrix multiplication axes.
+
+    When only one factor participates, its substitution axes
+    remain free. The independent factor need not be broadcast.
+
+    The result retains substitution axes before matrix axes.
+    For rank-zero substitution, no additional axes are required.
+    """
+
+    r = array_rank
+
+    combined = ArrayTensorProduct(left, right)
+
+    # With both factors participating, the tensor product
+    # has axis order (S_left, i, k, S_right, l, j).
+    if r and left_participates and right_participates:
+        groups = tuple(
+            (axis, r + 2 + axis)
+            for axis in range(r)
+        )
+
+        # Align corresponding substitution coordinates
+        # before matrix contraction. The resulting axis
+        # order is (i, k, l, j, S).
+        diagonal = ArrayDiagonal(combined, *groups)
+
+        contracted = ArrayContraction(
+            diagonal, (1, 2)
+        )
+
+        # Contraction leaves (i, j, S). Restore (S, i, j).
+        result = _permute_dims(
+            contracted,
+            tuple(range(2, r + 2)) + (0, 1),
+        )
+
+        return result, True
+
+    # At most one factor has positive-rank substitution axes.
+    # Compute the matrix contraction positions from the number
+    # of leading substitution axes on each factor.
+    a = r if left_participates else 0
+    b = r if right_participates else 0
+
+    contracted = ArrayContraction(
+        combined,
+        (a + 1, a + b + 2),
+    )
+
+    # Right-only participation leaves (i, S, j) after contraction.
+    # Move the substitution axes ahead of both matrix axes.
+    if r and right_participates:
+        contracted = _permute_dims(
+            contracted,
+            tuple(range(1, r + 1)) + (0, r + 1),
+        )
+
+    return contracted, (
+        left_participates or right_participates
+    )
+
+
+def _lift_matrix_product(node, variable, array):
+    """
+    Lift a matrix product without broadcasting independent factors.
+
+    Flatten nested matrix products, separate scalar coefficients,
+    and recursively lift the matrix factors.
+
+    Matrix factors are combined incrementally while preserving
+    matrix multiplication order. Substitution axes are aligned
+    only between factors that possess them.
+
+    Internally, lifted expressions place substitution axes before
+    their original matrix axes. Independent factors retain their
+    original shapes.
+
+    Rank-zero substitution can transform a factor without changing
+    its shape. Consequently, an unchanged shape does not imply an
+    unchanged expression.
+    """
+
+    def collect_factors(expr):
+        factors = []
+
+        for arg in expr.args:
+            if isinstance(arg, MatMul):
+                factors.extend(collect_factors(arg))
+            else:
+                factors.append(arg)
+
+        return factors
+
+    factors = collect_factors(node)
+
+    scalar_factors = [
+        arg for arg in factors
+        if get_shape(arg) == ()
+    ]
+
+    matrix_factors = [
+        arg for arg in factors
+        if get_shape(arg) != ()
+    ]
+
+    coefficient = Mul(*scalar_factors)
+    coefficient_depends = variable in coefficient.free_symbols
+
+    if coefficient_depends:
+        lifted_coefficient = _lift_dependent_scalar(
+            coefficient, variable, array
+        )
+    else:
+        lifted_coefficient = coefficient
+
+    array_shape = get_shape(array)
+    array_rank = len(array_shape)
+
+    lifted_factors = []
+
+    for factor in matrix_factors:
+        original_shape = get_shape(factor)
+
+        lifted = _lift_captured_coefficients_recursive(
+            factor, variable, array
+        )
+
+        lifted_shape = get_shape(lifted)
+
+        # Participation describes the presence of additional
+        # substitution axes, not whether lifting changed the
+        # expression. Rank-zero lifting adds no axes.
+        if lifted_shape == original_shape:
+            participates = False
+        elif lifted_shape == array_shape + original_shape:
+            participates = True
+        else:
+            raise ValueError(
+                f"Unexpected lifted matrix shape: {lifted_shape}; "
+                f"expected {original_shape} or "
+                f"{array_shape + original_shape}"
+            )
+
+        lifted_factors.append((lifted, participates))
+
+    # Preserve an entirely unchanged independent product.
+    if (
+        not coefficient_depends
+        and all(
+            lifted == original
+            for (lifted, _), original in zip(
+                lifted_factors, matrix_factors
+            )
+        )
+    ):
+        return node
+
+    accumulator, participates = lifted_factors[0]
+
+    for factor, factor_participates in lifted_factors[1:]:
+        accumulator, participates = (
+            _multiply_participating_matrices(
+                accumulator,
+                participates,
+                factor,
+                factor_participates,
+                array_rank,
+            )
+        )
+
+    if not coefficient_depends and lifted_coefficient == 1:
+        return accumulator
+
+    # Attach the scalar coefficient after multiplying the matrix
+    # factors. If both the coefficient and matrix product have
+    # substitution axes, align their corresponding coordinates.
+    result = ArrayTensorProduct(
+        lifted_coefficient, accumulator
+    )
+
+    if coefficient_depends and participates and array_rank:
+        groups = tuple(
+            (axis, array_rank + axis)
+            for axis in range(array_rank)
+        )
+
+        result = ArrayDiagonal(result, *groups)
+
+        result = _permute_dims(
+            result,
+            tuple(range(2, array_rank + 2)) + (0, 1),
+        )
+
+    return result
+
+
+def _lift_captured_coefficients_recursive(node, variable, array):
+    """
+    Recursively lift an expression over a substitution array.
+
+    Let S be the substitution array shape and T be the original
+    expression shape. Internally, lifted expressions have shape
+    S + T, while expressions requiring no additional substitution
+    axes may retain shape T.
+
+    Rank-zero substitution may change an expression without
+    changing its shape.
+
+    The caller must validate dimensional and index-range metadata
+    before entering this recursive dispatcher.
+
+    Recursive descent through original subexpressions inherits
+    this restriction without repeating expression-wide validation.
+
+    Unsupported dependent structured expressions raise
+    ``_UnsupportedStructuredLifting``. Component-selection handlers
+    may use this exception to fall back to scalar lifting.
+    Other exceptions are not intercepted by that fallback.
+    """
+
+    if isinstance(node, ZeroMatrix):
+        return ZeroArray(*get_shape(array) + get_shape(node))
+
+    if isinstance(node, ZeroArray):
+        original_shape = get_shape(node)
+        return ZeroArray(*(get_shape(array) + original_shape))
+
+    if isinstance(node, MatMul):
+        return _lift_matrix_product(node, variable, array)
+
+    if isinstance(node, ArrayContraction):
+        lifted_tensor, added_rank = (
+            _lift_captured_coefficients_child(node, variable, array)
+        )
+        if added_rank is None:
+            return node
+        shifted_indices = [
+            tuple(index + added_rank for index in contraction)
+            for contraction in node.contraction_indices
+        ]
+        return ArrayContraction(lifted_tensor, *shifted_indices)
+
+    if isinstance(node, ArrayDiagonal):
+        lifted_tensor, added_rank = (
+            _lift_captured_coefficients_child(node, variable, array)
+        )
+        if added_rank is None:
+            return node
+        shifted_indices = [
+            tuple(index + added_rank for index in diagonal)
+            for diagonal in node.diagonal_indices
+        ]
+        return ArrayDiagonal(lifted_tensor, *shifted_indices)
+
+    # ArrayTensorProduct can retain its operation after lifting.
+    if isinstance(node, ArrayTensorProduct):
+        scalar_factors = []
+        other_args = []
+        for arg in node.args:
+            if _is_plain_scalar(arg):
+                scalar_factors.append(arg)
+            else:
+                other_args.append(arg)
+        new_args = []
+        derivative_axis_positions = []
+
+        array_shape = get_shape(array)
+        array_rank = len(array_shape)
+        axis_offset = 0
+
+        # Combine scalar factors. A variable-dependent coefficient
+        # contributes its own differentiation axes.
+        if scalar_factors:
+            coefficient = Mul(*scalar_factors)
+
+            if variable in coefficient.free_symbols:
+                lifted_coefficient = _lift_dependent_scalar(
+                    coefficient,
+                    variable,
+                    array
+                )
+                new_args.append(lifted_coefficient)
+
+                derivative_axis_positions.append(
+                    tuple(range(axis_offset, axis_offset + array_rank))
+                )
+                axis_offset += array_rank
+            else:
+                new_args.append(coefficient)
+
+        # Lift each non-scalar factor and record its axis positions.
+        for arg in other_args:
+            original_shape = get_shape(arg)
+
+            lifted_arg = _lift_captured_coefficients_recursive(
+                arg, variable, array
+            )
+
+            lifted_shape = get_shape(lifted_arg)
+
+            new_args.append(lifted_arg)
+
+            if lifted_shape == original_shape:
+                # This factor did not acquire differentiation axes.
+                axis_offset += len(original_shape)
+
+            elif lifted_shape == array_shape + original_shape:
+                # Its differentiation axes are at the beginning
+                # of the factor's axis sequence.
+                derivative_axis_positions.append(
+                    tuple(range(axis_offset, axis_offset + array_rank))
+                )
+                axis_offset += len(lifted_shape)
+
+            else:
+                raise ValueError(
+                    f"Unexpected lifted shape: {lifted_shape}; "
+                    f"expected {original_shape} or "
+                    f"{array_shape + original_shape}"
+                )
+
+        combined = ArrayTensorProduct(*new_args)
+
+        # No factor contributed differentiation axes.
+        if not derivative_axis_positions:
+            if combined == node:
+                return node
+            return combined
+
+        # One factor contributed differentiation axes. They need
+        # reordering, but there is nothing to diagonalize.
+        if len(derivative_axis_positions) == 1:
+            derivative_positions = derivative_axis_positions[0]
+            total_rank = len(get_shape(combined))
+
+            permutation = (
+                derivative_positions
+                + tuple(
+                    i for i in range(total_rank)
+                    if i not in derivative_positions
+                )
+            )
+
+            if permutation == tuple(range(total_rank)):
+                return combined
+
+            return _permute_dims(combined, permutation)
+
+        # Multiple factors contributed differentiation axes.
+        # Align corresponding axes across those factors.
+        diagonal_groups = [
+            tuple(positions[i] for positions in derivative_axis_positions)
+            for i in range(array_rank)
+        ]
+
+        diagonal = ArrayDiagonal(combined, *diagonal_groups)
+
+        # ArrayDiagonal places the shared differentiation axes last.
+        # Move them to the front.
+        diagonal_rank = len(get_shape(diagonal))
+        non_diagonal_rank = diagonal_rank - array_rank
+
+        permutation = (
+            tuple(range(non_diagonal_rank, diagonal_rank))
+            + tuple(range(non_diagonal_rank))
+        )
+
+        return _permute_dims(diagonal, permutation)
+
+    if isinstance(node, (ArrayAdd, MatAdd)):
+        original_shape = get_shape(node)
+        expected_shape = get_shape(array) + original_shape
+
+        lifted_args = [
+            _lift_captured_coefficients_recursive(arg, variable, array)
+            for arg in node.args
+        ]
+
+        # Only promote summands if at least one summand was
+        # expanded by lifting a captured coefficient.
+        has_expanded_term = any(
+            get_shape(arg) == expected_shape
+            for arg in lifted_args
+        )
+
+        if not has_expanded_term:
+            if tuple(lifted_args) == node.args:
+                return node
+            if isinstance(node, ArrayAdd):
+                return ArrayAdd.fromiter(lifted_args)
+            return node.func(*lifted_args)
+
+        ones_array = ArrayElementwiseApplyFunc(
+            Lambda(variable, 1), array
+        )
+        promoted_args = []
+
+        for arg in lifted_args:
+            arg_shape = get_shape(arg)
+
+            if arg_shape == expected_shape:
+                promoted_args.append(arg)
+            elif arg_shape == original_shape:
+                promoted_args.append(
+                    ArrayTensorProduct(ones_array, arg)
+                )
+            else:
+                raise ValueError(
+                    f"Unexpected shape in {type(node).__name__}: "
+                    f"{arg_shape}; expected {original_shape} or "
+                    f"{expected_shape}"
+                )
+
+        return ArrayAdd.fromiter(promoted_args)
+
+    if isinstance(node, PermuteDims):
+        def reconstruct(lifted_expr, added_shape):
+            if not added_shape:
+                return node.func(lifted_expr, node.permutation)
+            added_rank = len(added_shape)
+            permutation = (
+                tuple(range(added_rank))
+                + tuple(
+                    i + added_rank
+                    for i in node.permutation.array_form
+                )
+            )
+            return _permute_dims(lifted_expr, permutation)
+
+        return _lift_captured_coefficients_unary(
+            node, variable, array, reconstruct
+        )
+
+    if isinstance(node, Reshape):
+        def reconstruct(lifted_expr, added_shape):
+            return Reshape(
+                lifted_expr,
+                added_shape + node.shape
+            )
+
+        return _lift_captured_coefficients_unary(
+            node, variable, array, reconstruct
+        )
+
+    if isinstance(node, (MatrixElement, ArrayElement)):
+        original_parent = node.args[0]
+        indices = tuple(node.indices)
+
+        parent_depends = variable in original_parent.free_symbols
+
+        indices_depend = any(
+            variable in index.free_symbols
+            for index in indices
+        )
+
+        if indices_depend:
+            return _lift_dependent_scalar(node, variable, array)
+
+        if not parent_depends:
+            return node
+
+        try:
+            lifted_parent = _lift_captured_coefficients_recursive(
+                original_parent, variable, array
+            )
+        except _UnsupportedStructuredLifting:
+            return _lift_dependent_scalar(node, variable, array)
+
+        if lifted_parent == original_parent:
+            return _lift_dependent_scalar(node, variable, array)
+
+        array_shape = get_shape(array)
+        expected_shape = array_shape + get_shape(original_parent)
+        lifted_shape = get_shape(lifted_parent)
+
+        if lifted_shape != expected_shape:
+            component_type = (
+                "MatrixElement"
+                if isinstance(node, MatrixElement)
+                else "ArrayElement"
+            )
+            raise ValueError(
+                f"Unexpected lifted shape in {component_type}: "
+                f"{lifted_shape}; expected {expected_shape}"
+            )
+
+        rank = len(array_shape)
+
+        if isinstance(node, MatrixElement):
+            m, n = original_parent.shape
+
+            tensor = ArrayTensorProduct(
+                lifted_parent,
+                MatrixUnit(m, n, node.i, node.j)
+            )
+
+            return ArrayContraction(
+                tensor,
+                (rank, rank + 2),
+                (rank + 1, rank + 3)
+            )
+
+        selections = (None,) * rank + indices
+
+        return _select_axes(lifted_parent, selections)
+
+    if _is_plain_scalar(node):
+        if variable not in node.free_symbols:
+            return node
+
+        return _lift_dependent_scalar(
+            node, variable, array
+        )
+
+    # No established structured lifting rule.
+    if variable not in node.free_symbols:
+        return node
+
+    raise _UnsupportedStructuredLifting(
+        "Captured-coefficient lifting of unsupported "
+        "structured expressions is not supported."
+    )
+
+
+def _lift_captured_coefficients_impl(node, variable, array):
+    """Validate metadata and lift captured coefficients.
+
+    Reject expressions whose recognized dimensional or index-range
+    metadata structurally contains the substitution variable.
+
+    The substitution array supplies replacement values and is not
+    subject to this metadata restriction.
+    """
+    if _find_metadata_conflict(node, variable) is not None:
+        raise NotImplementedError(
+            "Captured-coefficient lifting with variable-dependent "
+            "dimensional or index-range metadata is not supported."
+        )
+
+    return _lift_captured_coefficients_recursive(
+        node, variable, array
+    )
+
+
+def _lift_captured_coefficients(node, variable, array):
+    """
+    Lift an expression and arrange its external substitution axes.
+
+    Let T be the original expression shape and S be the substitution
+    array shape. Return an expression with shape T + S.
+
+    The internal lifting implementation returns expressions with
+    shape S + T or T. When the lifted expression retains shape T,
+    form its tensor product with a constant-one elementwise function
+    over the substitution array. This also applies when S is empty.
+
+    The final permutation places the original expression axes
+    before the substitution axes, as required by the enclosing
+    elementwise differentiation algorithm.
+    """
+    lifted = _lift_captured_coefficients_impl(
+        node, variable, array
+    )
+
+    array_shape = get_shape(array)
+    original_shape = get_shape(node)
+    expected_shape = array_shape + original_shape
+
+    lifted_shape = get_shape(lifted)
+
+    if lifted_shape == original_shape:
+        ones_array = ArrayElementwiseApplyFunc(
+            Lambda(variable, 1), array
+        )
+        lifted = ArrayTensorProduct(ones_array, lifted)
+
+    elif lifted_shape != expected_shape:
+        raise ValueError(
+            f"Unexpected lifted shape: {lifted_shape}; "
+            f"expected {original_shape} or {expected_shape}"
+        )
+
+    array_rank = len(array_shape)
+    original_rank = len(original_shape)
+
+    permutation = (
+        tuple(range(array_rank, array_rank + original_rank))
+        + tuple(range(array_rank))
+    )
+
+    return _permute_dims(lifted, permutation)
+
 
 
 @singledispatch
@@ -63,7 +970,36 @@ def _(expr: Mul, x: _ArrayExpr):
 
 @array_derive.register(Pow)
 def _(expr: Pow, x: _ArrayExpr):
-    return Pow._eval_derivative(expr, x)
+    addends = []
+    if not (expr.free_symbols & x.free_symbols):
+        return ZeroArray(*get_shape(x))
+    if not expr.base.is_commutative:
+        raise NotImplementedError(
+           "derivative of a power with a noncommutative base is not supported"
+        )
+    if expr.base.free_symbols & x.free_symbols:
+        if get_shape(expr.base) != ():
+            raise NotImplementedError(
+                "derivative of a power with a non-scalar base is not supported"
+            )
+        dbase = array_derive(expr.base, x)
+        if not isinstance(dbase, ZeroArray) and (dbase == 0) != True:
+            addends.append(
+                _array_tensor_product(expr * expr.exp / expr.base, dbase)
+            )
+    if expr.exp.free_symbols & x.free_symbols:
+        if get_shape(expr.exp) != ():
+            raise NotImplementedError(
+                "derivative of a power with a non-scalar exponent is not supported"
+            )
+        dexp = array_derive(expr.exp, x)
+        if not isinstance(dexp, ZeroArray) and (dexp == 0) != True:
+            addends.append(
+                _array_tensor_product(expr * log(expr.base), dexp)
+            )
+    if not addends:
+        return ZeroArray(*get_shape(x))
+    return _array_add(*addends)
 
 
 @array_derive.register(Function)
@@ -96,8 +1032,55 @@ def _(expr: Trace, x: _ArrayExpr):
     return array_derive(convert_matrix_to_array(expr), x)
 
 
+@array_derive.register(ArrayElement)
+def _(expr: ArrayElement, x: Expr):
+    """
+    Differentiate a selected array component.
+
+    For an array parent, differentiate the parent expression
+    and select its output coordinates while retaining all
+    differentiation axes.
+
+    Matrix-expression parents use scalar component selection
+    before differentiation.
+
+    A rank-zero array parent has no output axes to select.
+    """
+    parent = expr.name
+    if not (parent.free_symbols & x.free_symbols):
+        return ZeroArray(*get_shape(x))
+    if isinstance(parent, MatrixExpr):
+        component = _select_component(parent, expr.indices)
+        if get_ndim(x) == 0:
+            return component.diff(x)
+        derivative = array_derive(component, x)
+        if isinstance(derivative, ZeroArray):
+            return derivative
+        return Reshape(derivative, get_shape(x))
+    dparent = array_derive(parent, x)
+    rank_parent = len(get_shape(parent))
+    if rank_parent == 0:
+        return dparent
+    rank_x = get_ndim(x)
+
+    # The parent derivative has differentiation axes first,
+    # followed by the original parent axes. Fix only the latter
+    # to obtain the derivative of the selected component.
+    return _select_axes(
+        dparent,
+        (None,) * rank_x + tuple(expr.indices),
+    )
+
+
 @array_derive.register(ArrayTensorProduct)
 def _(expr: ArrayTensorProduct, x: Expr):
+    """
+    Differentiate a tensor product using the product rule.
+
+    Each term differentiates one factor and retains the other
+    factors in their original order. The differentiation axes
+    are moved ahead of all original tensor-product axes.
+    """
     args = expr.args
     addend_list = []
     for i, arg in enumerate(expr.args):
@@ -113,6 +1096,12 @@ def _(expr: ArrayTensorProduct, x: Expr):
         tot2 = tot1 + len(shape_prev)
         tot3 = tot2 + len(get_shape(arg))
         tot4 = tot3 + len(shape_succ)
+
+        # Describe the current axis order relative to the
+        # desired order: differentiation axes, preceding
+        # factor axes, differentiated factor axes, and
+        # succeeding factor axes. Invert this mapping (below)
+        # to move the differentiation axes to the front.
         perm = list(range(tot1, tot2)) + \
                list(range(tot1)) + list(range(tot2, tot3)) + \
                list(range(tot3, tot4))
@@ -212,37 +1201,95 @@ def _(expr: Inverse, x: Expr):
     pp = _permute_dims(mp, list(range(1, rank_x + 1)) + [0, rank_x + 1])
     return pp
 
-
 @array_derive.register(ElementwiseApplyFunction)
 def _(expr: ElementwiseApplyFunction, x: Expr):
+    """
+    Differentiate a matrix-valued elementwise function.
+
+    The chain rule contains two contributions: differentiation
+    through the bound function argument and differentiation
+    through variables captured by the function body.
+
+    Both contributions have differentiation axes first,
+    followed by the output matrix axes.
+    """
     assert get_ndim(expr) == 2
     assert get_ndim(x) == 2
+
     fdiff = expr._get_function_fdiff()
     dexpr = array_derive(expr.expr, x)
+
+    # Contribution from differentiating the bound Lambda argument.
     tp = _array_tensor_product(
         ElementwiseApplyFunction(fdiff, expr.expr),
         dexpr
     )
-    td = _array_diagonal(
+
+    # The tensor product has axis order (i, j, a, b, k, l),
+    # where (a, b) are differentiation axes. Identify the
+    # corresponding output coordinates to obtain (a, b, i, j).
+    bound_derivative = _array_diagonal(
         tp, (0, 4), (1, 5)
     )
-    return td
 
+    # Contribution from differentiating variables captured by the Lambda.
+    variable = expr.function.variables[0]
+    body = expr.function.expr
+    if not (x.free_symbols & body.free_symbols):
+        return bound_derivative
+    captured_derivative = array_derive(body, x)
+
+    # Substitute each output matrix component into the
+    # captured derivative while retaining differentiation axes.
+    lifted_captured = _lift_captured_coefficients(
+        captured_derivative, variable, expr.expr
+    )
+    return ArrayAdd(bound_derivative, lifted_captured)
 
 @array_derive.register(ArrayElementwiseApplyFunc)
 def _(expr: ArrayElementwiseApplyFunc, x: Expr):
+    """
+    Differentiate an elementwise function over an array.
+
+    Combine the contribution through the bound function
+    argument with the contribution through captured variables.
+
+    If the differentiation variable has rank b and the output
+    array has rank c, the result has b differentiation axes
+    followed by c output axes.
+    """
     fdiff = expr._get_function_fdiff()
     subexpr = expr.expr
+
+    # Contribution from differentiating the bound Lambda argument.
     dsubexpr = array_derive(subexpr, x)
     tp = _array_tensor_product(
         dsubexpr,
         ArrayElementwiseApplyFunc(fdiff, subexpr)
     )
+
     b = get_ndim(x)
     c = get_ndim(expr)
-    diag_indices = [(b + i, b + c + i) for i in range(c)]
-    return _array_diagonal(tp, *diag_indices)
 
+    # The tensor product contains differentiation axes followed
+    # by two copies of the output axes. Diagonalize corresponding
+    # output coordinates while preserving differentiation axes.
+    diag_indices = [(b + i, b + c + i) for i in range(c)]
+    bound_derivative = _array_diagonal(tp, *diag_indices)
+
+    # Contribution from differentiating variables captured by the Lambda.
+    variable = expr.function.variables[0]
+    body = expr.function.expr
+    if not (x.free_symbols & body.free_symbols):
+        return bound_derivative
+    captured_derivative = array_derive(body, x)
+    lifted_captured = _lift_captured_coefficients(
+        captured_derivative, variable, subexpr
+    )
+
+    # The lifting wrapper places differentiation axes before
+    # substitution axes, matching the bound contribution.
+    return ArrayAdd(bound_derivative, lifted_captured)
 
 @array_derive.register(MatrixExpr)
 def _(expr: MatrixExpr, x: Expr):
@@ -305,20 +1352,22 @@ def _(expr: DiagMatrix, x: Expr):
 
 @array_derive.register(DiagonalMatrix)
 def _(expr: DiagonalMatrix, x: Expr):
-    # ``DiagonalMatrix(M)[i, j] = M[i, j]*KroneckerDelta(i, j)``: the
-    # derivative is the derivative of ``M`` with its two matrix axes
-    # diagonalized together with a new identity matrix axis.
+    # ``DiagonalMatrix(M)[i, j] = M[i, j]*KroneckerDelta(i, j)``:
+    # multiply the derivative of ``M`` by a rectangular identity mask.
     r, c = expr.shape
-    if r != c:
-        # Non-square arguments zero out the elements beyond the diagonal
-        # length, which cannot be expressed by the diagonalization below:
-        raise NotImplementedError("derivative of a non-square DiagonalMatrix")
+    if r == 0 or c == 0:
+        return ZeroArray(*(get_shape(x) + get_shape(expr)))
     darg = array_derive(expr.arg, x)
     rank_x = len(get_shape(x))
     if isinstance(darg, ZeroArray):
         return ZeroArray(*(get_shape(x) + get_shape(expr)))
-    tp = _array_tensor_product(darg, Identity(r))
-    return _array_diagonal(tp, (rank_x, rank_x + 1, rank_x + 2))
+    mask = MatrixSlice(Identity(Max(r, c)), (0, r), (0, c))
+    tp = _array_tensor_product(darg, mask)
+    return _array_diagonal(
+        tp,
+        (rank_x, rank_x + 2),
+        (rank_x + 1, rank_x + 3),
+    )
 
 
 @array_derive.register(ArrayContraction)

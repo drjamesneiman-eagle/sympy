@@ -1,20 +1,34 @@
 from __future__ import annotations
 import random
 
-from sympy import tensordiagonal, eye, KroneckerDelta, Array, Sum
-from sympy.core.symbol import symbols
+from sympy import (
+    tensordiagonal, eye, KroneckerDelta, Array, Sum,
+    Integral, Lambda, Subs, Derivative, Function, Tuple
+)
+from sympy.core.basic import Basic
+from sympy.core.numbers import Integer
+from sympy.core.symbol import symbols, Dummy, Symbol
+from sympy.core.traversal import preorder_traversal
 from sympy.functions.elementary.trigonometric import (cos, sin)
 from sympy.matrices.expressions.diagonal import DiagMatrix
-from sympy.matrices.expressions.matexpr import MatrixSymbol
-from sympy.matrices.expressions.special import ZeroMatrix
+from sympy.matrices.expressions.matexpr import MatrixElement, MatrixSymbol
+from sympy.matrices.expressions.special import Identity, ZeroMatrix
+from sympy.matrices.expressions.trace import Trace
+from sympy.matrices.immutable import ImmutableDenseMatrix
 from sympy.tensor.array.arrayop import (permutedims, tensorcontraction, tensorproduct)
 from sympy.tensor.array.dense_ndim_array import ImmutableDenseNDimArray
+from sympy.tensor.indexed import Idx, IndexedBase
 from sympy.combinatorics import Permutation
 from sympy.tensor.array.expressions.array_expressions import ZeroArray, OneArray, ArraySymbol, ArrayElement, \
     PermuteDims, ArrayContraction, ArrayTensorProduct, ArrayDiagonal, \
     ArrayAdd, nest_permutation, ArrayElementwiseApplyFunc, _EditArrayContraction, _ArgE, _array_tensor_product, \
     _array_contraction, _array_diagonal, _array_add, _permute_dims, Reshape, ArraySum, _split_scalar_coefficient, \
-    get_shape, get_ndim, _ArrayExpr
+    get_shape, get_ndim, _ArrayExpr, _find_metadata_conflict
+from sympy.tensor.array.expressions.utils import (
+    _find_binding_conflict,
+    _find_derivative_conflict,
+    _unique_preorder_traversal,
+)
 from sympy.testing.pytest import raises
 
 i, j, k, l, m, n = symbols("i j k l m n")
@@ -933,7 +947,6 @@ def test_array_diagonal_push_indices_up_nonstatic():
     # The diagonal groups stored in ``_positions`` are sympy ``Tuple``s, which
     # are not Python ``tuple``s, so the isinstance check must accept both --
     # otherwise indices landing in a diagonal group came back as ``None``.
-    from sympy.tensor.array.expressions.array_expressions import ArrayDiagonal
     d = symbols("d")
     M = ArraySymbol("M", (d, d, d))
     diag = ArrayDiagonal(M, (0, 2))
@@ -946,7 +959,6 @@ def test_array_diagonal_push_indices_up_nonstatic():
 def test_apply_recursively_over_nested_lists_preserves_tuple():
     # A nested sympy ``Tuple`` must stay a ``Tuple`` (the branch handling it was
     # unreachable, so it used to be rebuilt as a plain ``tuple``).
-    from sympy import Tuple
     from sympy.tensor.array.expressions.utils import \
         _apply_recursively_over_nested_lists as apply_nested
     ident = lambda x: x
@@ -954,6 +966,403 @@ def test_apply_recursively_over_nested_lists_preserves_tuple():
     # plain lists/tuples are still returned as tuples
     assert isinstance(apply_nested(ident, [1, 2]), tuple)
     assert isinstance(apply_nested(ident, (1, 2)), tuple)
+
+
+def test_unique_preorder_traversal_order():
+    x = Symbol("x")
+    y = Symbol("y")
+    z = Symbol("z")
+    s = x + y
+    expr = Tuple(s, s, z, x)
+    assert list(_unique_preorder_traversal(expr)) == [
+        expr, s, *s.args, z
+    ]
+    assert list(_unique_preorder_traversal(x)) == [x]
+    empty = Tuple()
+    assert list(_unique_preorder_traversal(empty)) == [
+        empty
+    ]
+
+
+def test_unique_preorder_traversal_pruning():
+    x = Symbol("x")
+    y = Symbol("y")
+    z = Symbol("z")
+    s = x + y
+    expr = Tuple(s, s, s, z)
+    traversal = _unique_preorder_traversal(expr)
+    assert next(traversal) == expr
+    assert next(traversal) == s
+    assert next(traversal) == s.args[0]
+    assert next(traversal) == s.args[1]
+    assert list(traversal) == [z]
+
+
+def test_unique_preorder_traversal_distinct_dummies():
+    d1 = Dummy("d")
+    d2 = Dummy("d")
+    assert d1 != d2
+    expr = Tuple(d1, d2, d1, d2)
+    assert list(_unique_preorder_traversal(expr)) == [
+        expr, d1, d2
+    ]
+
+
+def test_unique_preorder_traversal_tensor_expression():
+    A = ArraySymbol("A", (2, 3))
+    B = ArraySymbol("B", (3, 2))
+    contraction = ArrayContraction(
+        ArrayTensorProduct(A, B),
+        (1, 2)
+    )
+    expr = Tuple(contraction, contraction, A, B)
+    expected = list(dict.fromkeys(preorder_traversal(expr)))
+    actual = list(_unique_preorder_traversal(expr))
+    assert actual == expected
+    assert len(actual) == len(set(actual))
+
+
+def test_unique_preorder_traversal_lazy():
+    accesses = []
+
+    class TrackedNode(Basic):
+        @property
+        def args(self):
+            accesses.append(self)
+            return self._args
+
+    x = Symbol("x")
+    y = Symbol("y")
+    z = Symbol("z")
+    shared = TrackedNode(x, y)
+    expr = Tuple(shared, shared, shared, z)
+    traversal = _unique_preorder_traversal(expr)
+    assert accesses == []
+    assert next(traversal) == expr
+    assert accesses == []
+    assert next(traversal) == shared
+    assert accesses == []
+    assert next(traversal) == x
+    assert accesses == [shared]
+    assert next(traversal) == y
+    assert next(traversal) == z
+    assert list(traversal) == []
+    assert accesses == [shared]
+
+
+def test_find_binding_conflict_basic():
+    t, k = symbols("t k")
+    expr = Sum(t + k, (k, 0, 1))
+    # An empty conflict set cannot produce a conflict.
+    assert _find_binding_conflict(expr, set()) is None
+    # An ordinary scalar expression has no binding declarations.
+    assert _find_binding_conflict(t + k, {t, k}) is None
+    # A non-conflicting binding declaration is permitted.
+    assert _find_binding_conflict(expr, {t}) is None
+    # Return the conflicting node and symbol.
+    assert _find_binding_conflict(expr, {k}) == (expr, {k})
+
+
+def test_find_binding_conflict_multiple_symbols():
+    t, k, j = symbols("t k j")
+    expr = Sum(t + k + j, (k, 0, 1), (j, 0, 1))
+    # Return only the intersection with the bound symbols.
+    assert _find_binding_conflict(expr, {t, k, j}) == (
+        expr, {k, j}
+    )
+
+
+def test_find_binding_conflict_nested():
+    t, k, j = symbols("t k j")
+    inner = Sum(t + k + j, (k, 0, 1))
+    outer = Integral(inner, (j, 0, 1))
+    # Discover a conflict inside a nonconflicting binder.
+    assert _find_binding_conflict(outer, {k}) == (
+        inner, {k}
+    )
+    # Discover a conflict at the outer binding declaration.
+    assert _find_binding_conflict(outer, {j, k}) == (
+        outer, {j}
+    )
+
+
+def test_find_binding_conflict_shared_subexpression():
+    t, k = symbols("t k")
+    shared = Sum(t + k, (k, 0, 1))
+    expr = sin(shared) + shared**2
+    # Repeated nonconflicting subexpressions are permitted.
+    assert _find_binding_conflict(expr, {t}) is None
+    # Repeated conflicting subexpressions are detected.
+    assert _find_binding_conflict(expr, {k}) == (
+        shared, {k}
+    )
+
+
+def test_find_binding_conflict_dummy_identity():
+    t = symbols("t")
+    k1 = Dummy("k")
+    k2 = Dummy("k")
+    expr = Sum(t + k1, (k1, 0, 1))
+    assert k1 != k2
+    # Identical names do not imply identical binding identities.
+    assert _find_binding_conflict(expr, {k2}) is None
+    # The actual bound identity produces a conflict.
+    assert _find_binding_conflict(expr, {k1}) == (
+        expr, {k1}
+    )
+
+
+def test_find_binding_conflict_protocol():
+    t, k = symbols("t k")
+    # Lambda binding declaration.
+    inner = Lambda(k, t + k)
+    expr = Lambda(t, inner)
+    assert _find_binding_conflict(expr, {k}) == (
+        inner, {k}
+    )
+    # Integral binding declaration.
+    expr = Integral(t + k, (k, 0, 1))
+    assert _find_binding_conflict(expr, {k}) == (
+        expr, {k}
+    )
+    # Subs binding declaration.
+    expr = Subs(t + k, k, 1)
+    assert _find_binding_conflict(expr, {k}) == (
+        expr, {k}
+    )
+    # Differentiation variables are not lexical binding
+    # declarations. This does not imply substitution safety.
+    f = Function("f")
+    expr = Derivative(f(t), t, evaluate=False)
+    assert _find_binding_conflict(expr, {t}) is None
+
+
+def test_find_derivative_conflict():
+    d = Dummy("d")
+    t = Dummy("t")
+    d_distinct = Dummy("d")
+    f = Function("f")
+    dependent = Derivative(f(d), d, evaluate=False)
+    independent = Derivative(f(t), t, evaluate=False)
+    distinct = Derivative(
+        f(d_distinct), d_distinct, evaluate=False
+    )
+    mixed = Derivative(f(d, t), t, evaluate=False)
+    assert _find_derivative_conflict(d**2 + 1, {d}) is None
+    assert _find_derivative_conflict(dependent, {d}) == dependent
+    assert _find_derivative_conflict(independent, {d}) is None
+    assert _find_derivative_conflict(distinct, {d}) is None
+    assert _find_derivative_conflict(mixed, {d}) == mixed
+    assert _find_derivative_conflict(
+        1 + dependent**2, {d}
+    ) == dependent
+    assert _find_derivative_conflict(
+        dependent, ()
+    ) is None
+
+
+def test_find_metadata_conflict_independent_metadata():
+    d = Dummy("d", integer=True, nonnegative=True)
+    n = Symbol("n", integer=True, positive=True)
+    A = ArraySymbol("A", (2, 3))
+    B = ArraySymbol("B", (3, 2))
+    M = MatrixSymbol("M", 2, 2)
+    V = ArraySymbol("V", (n, 2))
+    assert _find_metadata_conflict(Integer(2), d) is None
+    assert _find_metadata_conflict(d**2 + 1, d) is None
+    assert _find_metadata_conflict(A, d) is None
+    assert _find_metadata_conflict(M, d) is None
+    assert _find_metadata_conflict(V, d) is None
+    expr = ArrayTensorProduct(d, A, B)
+    assert _find_metadata_conflict(expr, d) is None
+
+
+def test_find_metadata_conflict_dependent_dimensions():
+    d = Dummy("d", integer=True, nonnegative=True)
+    V = ArraySymbol("V", (d + 1, 2))
+    W = MatrixSymbol("W", d + 1, 2)
+    assert _find_metadata_conflict(V, d) == (
+        V, "dimension", d + 1
+    )
+    assert _find_metadata_conflict(W, d) == (
+        W, "dimension", d + 1
+    )
+    expr = PermuteDims(V, [1, 0])
+    assert _find_metadata_conflict(expr, d) == (
+        expr, "dimension", d + 1
+    )
+    identity = Identity(d + 1)
+    assert _find_metadata_conflict(identity, d) == (
+        identity, "dimension", d + 1
+    )
+
+
+def test_find_metadata_conflict_dummy_identity():
+    d1 = Dummy("d", integer=True, nonnegative=True)
+    d2 = Dummy("d", integer=True, nonnegative=True)
+    assert d1 != d2
+    V = ArraySymbol("V", (d2 + 1, 2))
+    assert _find_metadata_conflict(V, d1) is None
+    assert _find_metadata_conflict(V, d2) == (
+        V, "dimension", d2 + 1
+    )
+
+
+def test_find_metadata_conflict_scalar_expressions():
+    d = Dummy("d", integer=True, nonnegative=True)
+    V = ArraySymbol("V", (d + 1, 2))
+    W = MatrixSymbol("W", d + 1, 2)
+    Q = MatrixSymbol("Q", d + 1, d + 1)
+    array_element = ArrayElement(V, (0, 1))
+    matrix_element = MatrixElement(W, 0, 1)
+    trace = Trace(Q)
+    assert get_shape(array_element) == ()
+    assert get_shape(matrix_element) == ()
+    assert get_shape(trace) == ()
+    assert d not in matrix_element.free_symbols
+    assert _find_metadata_conflict(array_element, d) == (
+        V, "dimension", d + 1
+    )
+    assert _find_metadata_conflict(matrix_element, d) == (
+        W, "dimension", d + 1
+    )
+    assert _find_metadata_conflict(trace, d) == (
+        Q, "dimension", d + 1
+    )
+
+
+def test_find_metadata_conflict_contracted_dimensions():
+    d = Dummy("d", integer=True, nonnegative=True)
+    L = ArraySymbol("L", (2, d + 1))
+    R = ArraySymbol("R", (d + 1, 3))
+    tensor = ArrayTensorProduct(L, R)
+    expr = ArrayContraction(tensor, (1, 2))
+    assert get_shape(tensor) == (2, d + 1, d + 1, 3)
+    assert get_shape(expr) == (2, 3)
+    assert _find_metadata_conflict(expr, d) == (
+        tensor, "dimension", d + 1
+    )
+
+
+def test_find_metadata_conflict_explicit_objects():
+    d = Dummy("d", integer=True, nonnegative=True)
+    matrix = ImmutableDenseMatrix([
+        [1, 2],
+        [3, 4]
+    ])
+    rank_zero = ImmutableDenseNDimArray([7], ())
+    assert _find_metadata_conflict(matrix, d) is None
+    assert _find_metadata_conflict(rank_zero, d) is None
+
+
+def test_find_metadata_conflict_indexed_metadata():
+    d = Dummy("d", integer=True, nonnegative=True)
+    n = Symbol("n", integer=True, positive=True)
+    K = IndexedBase("K")
+    J = IndexedBase("J", shape=(5,))
+    H = IndexedBase("H", shape=(d + 1,))
+    i_fixed = Idx("i", (0, 4))
+    i_dependent = Idx("i", (0, d))
+    i_shifted = Idx("i", (d, d + 4))
+    i_symbolic = Idx("i", (0, n - 1))
+    i_unknown = Idx("i")
+    j_unknown = Idx("j")
+    j_dependent = Idx("j", (0, d))
+    assert _find_metadata_conflict(K[i_fixed], d) is None
+    assert _find_metadata_conflict(K[i_unknown], d) is None
+    assert _find_metadata_conflict(K[0], d) is None
+    assert _find_metadata_conflict(K[i_symbolic], d) is None
+    assert _find_metadata_conflict(K[i_dependent], d) == (
+        i_dependent, "upper_bound", d
+    )
+    assert _find_metadata_conflict(K[i_shifted], d) == (
+        i_shifted, "lower_bound", d
+    )
+    assert _find_metadata_conflict(J[i_dependent], d) == (
+        i_dependent, "upper_bound", d
+    )
+    assert _find_metadata_conflict(J[i_shifted], d) == (
+        i_shifted, "lower_bound", d
+    )
+    assert _find_metadata_conflict(H[i_fixed], d) == (
+        H, "dimension", d + 1
+    )
+    assert _find_metadata_conflict(H[i_unknown], d) == (
+        H, "dimension", d + 1
+    )
+    assert _find_metadata_conflict(
+        K[i_dependent, j_unknown], d
+    ) == (
+        i_dependent, "upper_bound", d
+    )
+    assert _find_metadata_conflict(
+        K[i_unknown, j_dependent], d
+    ) == (
+        j_dependent, "upper_bound", d
+    )
+
+
+def test_find_metadata_conflict_component_indices():
+    d = Dummy("d", integer=True, nonnegative=True)
+    A = ArraySymbol("A", (2, 3))
+    M = MatrixSymbol("M", 2, 2)
+    array_element = ArrayElement(A, (d, 1))
+    matrix_element = MatrixElement(M, d, 1)
+    assert d in array_element.free_symbols
+    assert d in matrix_element.free_symbols
+    assert _find_metadata_conflict(array_element, d) is None
+    assert _find_metadata_conflict(matrix_element, d) is None
+
+
+def test_find_metadata_conflict_lexical_binding():
+    d = Dummy("d", integer=True, nonnegative=True)
+    V = ArraySymbol("V", (d + 1, 2))
+    A = ArraySymbol("A", (2, 3))
+    expr = Lambda(d, ArrayElement(V, (0, 1)))
+    assert d not in expr.free_symbols
+    assert _find_metadata_conflict(expr, d) == (
+        V, "dimension", d + 1
+    )
+    expr = ArrayElementwiseApplyFunc(
+        Lambda(d, d**2), A
+    )
+    assert _find_metadata_conflict(expr, d) is None
+
+
+def test_find_metadata_conflict_diagnostic_order():
+    d = Dummy("d", integer=True, nonnegative=True)
+    A = ArraySymbol("A", (2, 3))
+    M = MatrixSymbol("M", 2, 2)
+    V = ArraySymbol("V", (d + 1, 2))
+    K = IndexedBase("K")
+    i_fixed = Idx("i", (0, 4))
+    i_dependent = Idx("i", (0, d))
+    shared_scalar = (
+        Trace(M)
+        + ArrayElement(A, (0, 1))
+        + K[i_fixed]
+    )
+    E = (
+        shared_scalar
+        + shared_scalar**2
+        + shared_scalar**3
+    )
+    dimension_conflict = ArrayElement(V, (0, 1))
+    range_conflict = K[i_dependent]
+    expr = Tuple(E, E, E)
+    assert _find_metadata_conflict(expr, d) is None
+    expr = Tuple(E, E, dimension_conflict)
+    assert _find_metadata_conflict(expr, d) == (
+        V, "dimension", d + 1
+    )
+    expr = Tuple(E, range_conflict, dimension_conflict)
+    assert _find_metadata_conflict(expr, d) == (
+        i_dependent, "upper_bound", d
+    )
+    expr = Tuple(E, dimension_conflict, range_conflict)
+    assert _find_metadata_conflict(expr, d) == (
+        V, "dimension", d + 1
+    )
 
 
 def test_arrayexpr_contraction_free_indices():
@@ -1121,7 +1530,6 @@ def test_array_sum_doit_and_as_explicit():
 def test_array_elementwise_apply_func_rank_zero_as_explicit():
     # applyfunc does not exist on the scalar that a rank-0 operand
     # explicitizes to:
-    from sympy import Lambda
     d = symbols("d")
     X = MatrixSymbol("X", 2, 2)
     tr = _array_contraction(X, (0, 1))
@@ -1150,7 +1558,6 @@ def test_edit_array_contraction_merge_scalars_rank_zero_applyfunc():
     # noncommutative object) into a Mul with matrix elements; it is a plain
     # scalar and has to be converted (e.g. the X-derivative of 1/Trace(X)
     # used to crash with "noncommutative scalars in MatMul"):
-    from sympy import Lambda, Trace
     d = symbols("d")
     X = MatrixSymbol("X", k, k)
     aeaf = ArrayElementwiseApplyFunc(Lambda(d, 1/d), _array_contraction(X, (0, 1)))

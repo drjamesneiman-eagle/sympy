@@ -3,7 +3,9 @@ import bisect
 from collections import defaultdict
 
 from sympy.core.containers import Tuple
+from sympy.core.function import Derivative
 from sympy.core.numbers import Integer
+from sympy.core.traversal import preorder_traversal
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -134,3 +136,82 @@ def _apply_permutation_to_list(perm: Permutation, target_list: list):
     for i, e in enumerate(target_list):
         new_list[perm(i)] = e
     return new_list
+
+
+def _unique_preorder_traversal(expr):
+    """Yield structurally distinct nodes in preorder.
+
+    Skip the descendants of previously encountered equal
+    subexpressions.
+
+    This traversal is appropriate for path-independent
+    inspections. It does not preserve occurrence-specific
+    context, such as enclosing lexical binding scopes.
+    """
+    visited = set()
+    traversal = preorder_traversal(expr)
+
+    for node in traversal:
+        if node in visited:
+            traversal.skip()
+            continue
+
+        visited.add(node)
+        yield node
+
+
+def _find_binding_conflict(expr, conflict_symbols):
+    """
+    Find a binding declaration that conflicts with the given symbols.
+
+    Return a pair containing the first conflicting expression node
+    and its conflicting bound symbols, or None if no conflict is
+    found.
+
+    Repeated subexpressions are inspected only once, and traversal
+    terminates upon discovery of a conflict.
+
+    This function detects lexical-binding conflicts using the
+    bound_symbols protocol. It does not establish the general
+    safety of symbolic substitution.
+    """
+    conflict_symbols = set(conflict_symbols)
+
+    if not conflict_symbols:
+        return None
+
+    for node in _unique_preorder_traversal(expr):
+        overlap = conflict_symbols.intersection(
+            getattr(node, "bound_symbols", ())
+        )
+
+        if overlap:
+            return node, overlap
+
+    return None
+
+
+def _find_derivative_conflict(expr, variables):
+    """
+    Find an unevaluated derivative containing a substitution variable.
+
+    Return the first conflicting ``Derivative`` node,
+    or ``None`` if no conflict is found.
+
+    Occurrence is determined structurally, rather than through
+    free-symbol dependence. Derivatives containing none of the
+    supplied variables do not constitute a conflict.
+
+    This conservative structural check does not establish
+    the general safety of symbolic substitution.
+    """
+    variables = tuple(variables)
+
+    if not variables:
+        return None
+
+    for node in _unique_preorder_traversal(expr):
+        if isinstance(node, Derivative) and node.has(*variables):
+            return node
+
+    return None

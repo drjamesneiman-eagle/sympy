@@ -23,17 +23,16 @@ from sympy.core.sorting import default_sort_key
 from sympy.core.symbol import (Dummy, Symbol)
 from sympy.matrices.matrixbase import MatrixBase
 from sympy.matrices.expressions.diagonal import diagonalize_vector
-from sympy.matrices.expressions.matexpr import MatrixExpr
+from sympy.matrices.expressions.matexpr import MatrixElement, MatrixExpr
 from sympy.matrices.expressions.matmul import MatMul
 from sympy.matrices.expressions.special import ZeroMatrix
 from sympy.tensor.array.arrayop import (permutedims, tensorcontraction, tensordiagonal, tensorproduct)
 from sympy.tensor.array.dense_ndim_array import ImmutableDenseNDimArray
 from sympy.tensor.array.ndim_array import NDimArray
-from sympy.tensor.indexed import (Indexed, IndexedBase)
-from sympy.matrices.expressions.matexpr import MatrixElement
+from sympy.tensor.indexed import (Indexed, IndexedBase, Idx)
 from sympy.tensor.array.expressions.utils import _apply_recursively_over_nested_lists, _sort_contraction_indices, \
     _get_mapping_from_sub_ndim_list, _build_push_indices_up_func_transformation, _get_contraction_links, \
-    _build_push_indices_down_func_transformation
+    _build_push_indices_down_func_transformation, _unique_preorder_traversal
 from sympy.combinatorics import Permutation
 from sympy.combinatorics.permutations import _af_invert
 from sympy.core.sympify import _sympify
@@ -737,7 +736,6 @@ class PermuteDims(_ArrayExpr):
     """
 
     def __new__(cls, expr, permutation=None, index_order_old=None, index_order_new=None, **kwargs):
-        from sympy.combinatorics import Permutation
         expr = _sympify(expr)
         expr_ndim = get_ndim(expr)
         permutation = cls._get_permutation_from_arguments(permutation, index_order_old, index_order_new, expr_ndim)
@@ -2284,6 +2282,71 @@ def get_shape(expr):
     if hasattr(expr, "shape"):
         return expr.shape
     return ()
+
+
+def _metadata_contains_variable(metadata, variable):
+    """Return whether the given metadata structurally contains the variable.
+
+    Python integers cannot contain symbolic variables. For symbolic
+    metadata, use structural occurrence rather than free-symbol
+    dependence.
+    """
+    if isinstance(metadata, int):
+        return False
+
+    if isinstance(metadata, Basic):
+        return metadata.has(variable)
+
+    raise TypeError(
+        f"Unexpected metadata type: {type(metadata).__name__}"
+    )
+
+
+def _iter_local_metadata(node):
+    """Yield recognized dimensional and index-range metadata.
+
+    Each result is a pair of the metadata kind and its
+    value. Unknown metadata is omitted.
+
+    For indexed expressions, inspect the declared dimensions of
+    IndexedBase objects and the available bounds of Idx objects
+    separately.
+    """
+    if isinstance(node, (MatrixExpr, _ArrayExpr, NDimArray)):
+        for dimension in get_shape(node):
+            yield "dimension", dimension
+
+    elif isinstance(node, IndexedBase):
+        if node.shape is not None:
+            for dimension in node.shape:
+                yield "dimension", dimension
+
+    elif isinstance(node, Idx):
+        if node.lower is not None:
+            yield "lower_bound", node.lower
+
+        if node.upper is not None:
+            yield "upper_bound", node.upper
+
+
+def _find_metadata_conflict(expr, variable):
+    """Find the first metadata value containing the variable.
+
+    Inspect recognized tensor dimensions and available index-range
+    bounds throughout the expression.
+
+    Return a tuple (node, kind, metadata) identifying the first conflict in preorder,
+    or None if no conflict is found.
+
+    This is a conservative structural check. It does not establish
+    general substitution safety or validate unknown metadata.
+    """
+    for node in _unique_preorder_traversal(expr):
+        for kind, metadata in _iter_local_metadata(node):
+            if _metadata_contains_variable(metadata, variable):
+                return node, kind, metadata
+
+    return None
 
 
 def nest_permutation(expr):
